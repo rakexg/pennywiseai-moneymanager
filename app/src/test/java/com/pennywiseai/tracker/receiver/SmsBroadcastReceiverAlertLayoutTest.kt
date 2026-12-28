@@ -1,10 +1,14 @@
 package com.pennywiseai.tracker.receiver
 
 import com.pennywiseai.tracker.data.database.entity.TransactionType
+import com.pennywiseai.tracker.receiver.SmsBroadcastReceiver.AlertSlot
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** Which actions a transaction alert gets; the picker always takes the third slot. */
+/**
+ * Which action fills a transaction alert's one free slot. Note always takes the
+ * third slot and the picker the second, so this is the whole layout question.
+ */
 class SmsBroadcastReceiverAlertLayoutTest {
     private fun layout(type: TransactionType, uncategorized: Boolean, excluded: Boolean = false, bill: Boolean = false) =
         SmsBroadcastReceiver.alertLayout(type, uncategorized, excluded, bill)
@@ -13,47 +17,56 @@ class SmsBroadcastReceiverAlertLayoutTest {
         SmsBroadcastReceiver.alertLayout(type, uncategorized, excluded, bill, tripAction = true)
 
     @Test
-    fun `a trip row's Remove from trip takes a quick pick's slot and never pushes past three actions`() {
-        // Not an expense + Remove from trip + Change
-        assertEquals(0 to true, inTrip(TransactionType.EXPENSE, uncategorized = false))
-        assertEquals(0 to true, inTrip(TransactionType.EXPENSE, uncategorized = true))
-        // Track/Update price + Remove from trip + More
-        assertEquals(0 to false, inTrip(TransactionType.EXPENSE, uncategorized = true, bill = true))
-        // an already-excluded unsorted row keeps one quick pick
-        assertEquals(1 to false, inTrip(TransactionType.EXPENSE, uncategorized = true, excluded = true))
-    }
-
-    @Test
-    fun `sorted spending and income get Not an expense plus Change`() {
+    fun `spending and income get Not an expense, sorted or not`() {
         listOf(TransactionType.EXPENSE, TransactionType.CREDIT, TransactionType.INCOME).forEach {
-            assertEquals(it.name, 0 to true, layout(it, uncategorized = false))
+            assertEquals(it.name, AlertSlot.EXCLUDE, layout(it, uncategorized = true))
+            assertEquals(it.name, AlertSlot.EXCLUDE, layout(it, uncategorized = false))
         }
     }
 
     @Test
-    fun `unsorted spending and income get one quick pick, Not an expense, More`() {
-        listOf(TransactionType.EXPENSE, TransactionType.CREDIT, TransactionType.INCOME).forEach {
-            assertEquals(it.name, 1 to true, layout(it, uncategorized = true))
-        }
+    fun `a bill's Track or Update price replaces Not an expense`() {
+        assertEquals(AlertSlot.BILL, layout(TransactionType.EXPENSE, uncategorized = true, bill = true))
+        assertEquals(AlertSlot.BILL, layout(TransactionType.EXPENSE, uncategorized = false, bill = true))
     }
 
     @Test
-    fun `transfers and investments keep two quick picks and never offer exclusion`() {
+    fun `transfers and investments never offer exclusion, so an unsorted one keeps a quick pick`() {
         listOf(TransactionType.TRANSFER, TransactionType.INVESTMENT).forEach {
-            assertEquals(it.name, 2 to false, layout(it, uncategorized = true))
-            assertEquals(it.name, 0 to false, layout(it, uncategorized = false))
+            assertEquals(it.name, AlertSlot.QUICK_PICK, layout(it, uncategorized = true))
+            assertEquals(it.name, AlertSlot.NONE, layout(it, uncategorized = false))
         }
     }
 
     @Test
     fun `an already-excluded transaction gets no exclusion button`() {
-        assertEquals(2 to false, layout(TransactionType.EXPENSE, uncategorized = true, excluded = true))
-        assertEquals(0 to false, layout(TransactionType.EXPENSE, uncategorized = false, excluded = true))
+        assertEquals(AlertSlot.QUICK_PICK, layout(TransactionType.EXPENSE, uncategorized = true, excluded = true))
+        assertEquals(AlertSlot.NONE, layout(TransactionType.EXPENSE, uncategorized = false, excluded = true))
     }
 
     @Test
-    fun `a bill's Track or Update price replaces Not an expense`() {
-        assertEquals(1 to false, layout(TransactionType.EXPENSE, uncategorized = true, bill = true))
-        assertEquals(0 to false, layout(TransactionType.EXPENSE, uncategorized = false, bill = true))
+    fun `a sorted row with nothing to offer leaves the alert at two actions`() {
+        assertEquals(AlertSlot.NONE, layout(TransactionType.TRANSFER, uncategorized = false))
+        assertEquals(AlertSlot.NONE, layout(TransactionType.EXPENSE, uncategorized = false, excluded = true))
+    }
+
+    @Test
+    fun `Remove from trip outranks every other claim on the slot`() {
+        // over Not an expense
+        assertEquals(AlertSlot.TRIP, inTrip(TransactionType.EXPENSE, uncategorized = false))
+        assertEquals(AlertSlot.TRIP, inTrip(TransactionType.EXPENSE, uncategorized = true))
+        // over a bill offer: a missed one is still listed under "Suggested", leaving a trip is not
+        assertEquals(AlertSlot.TRIP, inTrip(TransactionType.EXPENSE, uncategorized = true, bill = true))
+        assertEquals(AlertSlot.TRIP, inTrip(TransactionType.CREDIT, uncategorized = false, bill = true))
+        // over a quick pick on a row that is already excluded
+        assertEquals(AlertSlot.TRIP, inTrip(TransactionType.EXPENSE, uncategorized = true, excluded = true))
+    }
+
+    @Test
+    fun `quick picks only fill the slot nothing else wants`() {
+        // every other claim beaten: unsorted, not excludable, no bill, no trip
+        assertEquals(AlertSlot.QUICK_PICK, layout(TransactionType.INVESTMENT, uncategorized = true))
+        // a bill offer takes it back
+        assertEquals(AlertSlot.BILL, layout(TransactionType.INVESTMENT, uncategorized = true, bill = true))
     }
 }

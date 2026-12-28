@@ -348,6 +348,9 @@
     <string name="notif_txn_action_not_income">Not income</string>
     <string name="notif_txn_excluded_spending">Won\'t count as spending</string>
     <string name="notif_txn_excluded_income">Won\'t count as income</string>
+    <!-- Direct reply: types straight into the transaction's Description field from the shade -->
+    <string name="notif_txn_action_note">Note</string>
+    <string name="notif_txn_note_hint">Add a note</string>
     <!-- Balance check (#734); %1$s the difference with currency; the bank name opens the text -->
     <string name="notif_balance_higher">Your balance is %1$s higher than recorded</string>
     <string name="notif_balance_lower">Your balance is %1$s lower than recorded</string>

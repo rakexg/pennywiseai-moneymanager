@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.provider.Telephony
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.os.BundleCompat
 import com.pennywiseai.parser.core.GenericTransactionExtractor
 import com.pennywiseai.parser.core.MessageTemplates
@@ -61,6 +62,13 @@ import kotlinx.coroutines.launch
  */
 class SmsBroadcastReceiver : BroadcastReceiver() {
 
+    /**
+     * What fills an alert's one free action slot, in front of the picker and Note.
+     * In the class body, not the companion: a classifier nested in a companion is
+     * only reachable as `SmsBroadcastReceiver.Companion.AlertSlot`.
+     */
+    internal enum class AlertSlot { TRIP, BILL, EXCLUDE, QUICK_PICK, NONE }
+
     @EntryPoint
     @InstallIn(SingletonComponent::class)
     interface SmsBroadcastReceiverEntryPoint {
@@ -87,11 +95,11 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         const val EXTRA_TRANSACTION_ID = "transaction_id"
         const val CHANNEL_ID = "transaction_notifications"
 
-        // Category actions occupy slots 0..1; Not an expense 2 and its Undo 3; the learned
-        // note's "Only this one" 4; "Track as … bill" / "Update price" slot 7; the learned
-        // note's Undo slot 8; picker reserves slot 9.
+        // The quick pick occupies slot 0; Not an expense 2 and its Undo 3; the learned
+        // note's "Only this one" 4; Note slot 5; "Track as … bill" / "Update price" slot 7; the
+        // learned note's Undo slot 8; picker reserves slot 9.
         // Codes are unique per (transactionId, slot): txId*10+slot cannot alias across
-        // transactions because take(2) bounds slot < 10. This numbering is used ONLY by
+        // transactions because every slot above is < 10. This numbering is used ONLY by
         // NotificationActionReceiver broadcasts — one filterEquals space; activity intents
         // (content → MainActivity, picker → QuickCategoryPickerActivity) are separate
         // components and keep their own lanes.
@@ -99,6 +107,8 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         private const val PICKER_SLOT = 9
         private const val TRACK_SLOT = 7
         private const val TRIP_SLOT = 6
+        private const val NOTE_SLOT = 5
+        private const val QUICK_PICK_SLOT = 0
 
         internal fun categoryRequestCode(transactionId: Long, slotIndex: Int): Int =
             (transactionId * CATEGORY_SLOT_BASE + slotIndex).toInt()
@@ -107,10 +117,11 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
             (transactionId * CATEGORY_SLOT_BASE + PICKER_SLOT).toInt()
 
         /**
-         * Two one-tap answers for "what was this for?": the most-used categories
+         * One-tap answers for "what was this for?": the most-used categories
          * the picker would offer for this type, topped up from the offered list
          * so a new install still gets buttons. "Others" is the question, never
-         * an answer.
+         * an answer. Returns up to two; an alert posts only the first
+         * ([AlertSlot.QUICK_PICK]), since Note and the picker take the other slots.
          */
         internal fun quickPicks(usedMostFirst: List<String>, offered: List<String>, exclude: String): List<String> {
             val skip = setOf(exclude, BuiltinCategoryNames.current("Others"))
@@ -118,14 +129,19 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         }
 
         /**
-         * Android shows three actions, and the picker always takes the last.
-         * A bill's "Track"/"Update price" ([billAction]) goes first; a bill is
-         * spending, so it never also offers "Not an expense". Otherwise expenses
-         * and income get "Not an expense"/"Not income", so an unsorted one keeps
-         * a single quick pick; transfers and investments aren't counted as
-         * either, so they keep both. A row that joined a running trip ([tripAction]) gets
-         * "Remove from trip" before the picker, which takes a quick pick's slot. Returns
-         * (quick picks, exclude?).
+         * Android shows three actions. Note always takes the last and the picker
+         * the one before it: a quick pick can be the wrong category, the picker
+         * never is. That leaves exactly one slot, and this says who gets it.
+         *
+         * "Remove from trip" ([tripAction]) first, because leaving a trip has no
+         * other one-tap route; a missed bill offer is still listed under
+         * "Suggested" on the Subscriptions screen. Then a bill's "Track as … bill"
+         * or "Update price" ([billAction]); a bill is spending, so it never also
+         * offers "Not an expense". Then "Not an expense"/"Not income", which
+         * transfers and investments never get because they count as neither, and
+         * an already-excluded row never gets because it is already out. A single
+         * quick pick fills the slot only when nothing above wants it and the row
+         * is unsorted; a sorted row with no claim leaves the alert at two actions.
          */
         internal fun alertLayout(
             type: TransactionType,
@@ -133,11 +149,12 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
             alreadyExcluded: Boolean,
             billAction: Boolean = false,
             tripAction: Boolean = false
-        ): Pair<Int, Boolean> {
-            val exclude = !billAction && !alreadyExcluded &&
-                type != TransactionType.TRANSFER && type != TransactionType.INVESTMENT
-            val picks = if (uncategorized) 2 - listOf(billAction, exclude, tripAction).count { it } else 0
-            return picks to exclude
+        ): AlertSlot = when {
+            tripAction -> AlertSlot.TRIP
+            billAction -> AlertSlot.BILL
+            !alreadyExcluded && type != TransactionType.TRANSFER && type != TransactionType.INVESTMENT -> AlertSlot.EXCLUDE
+            uncategorized -> AlertSlot.QUICK_PICK
+            else -> AlertSlot.NONE
         }
 
         /** [quickPicks] for [transaction]: the whole usage ranking, filtered to its type afterwards. */
@@ -1020,45 +1037,58 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                     )
                 )
 
-            // Notification action slots are precious (Android collapses past 3),
-            // so the last opens the full picker; see [alertLayout] for the rest. (#303)
+            // Notification action slots are precious (Android collapses past 3), so Note
+            // takes the last, the picker the one before it, and [alertLayout] says who
+            // gets the single slot in front of them. (#303)
             val notificationId = transactionId.toInt()
-            // A repeat charge's "Track as … bill", or a repriced bill's "Update price",
-            // goes first. They never both apply: a price change needs a subscription,
-            // and Track needs there to be none.
+            // A repeat charge's "Track as … bill", or a repriced bill's "Update price".
+            // They never both apply: a price change needs a subscription, and Track needs
+            // there to be none.
             val billAction = repricedBillId != null || trackCycle != null
-            if (billAction) {
+            val slot = alertLayout(
+                transaction.transactionType,
+                uncategorized,
+                transaction.excludedFromAnalytics,
+                billAction,
+                tripAction = trip != null
+            )
+            // Only set when the bill button is really on the alert: [postLearned] carries
+            // the alert's first action over to the learned note by position, so a trip row
+            // that outranked its bill offer must not claim to have one.
+            if (slot == AlertSlot.BILL) {
                 notificationBuilder.addExtras(android.os.Bundle().apply { putBoolean(EXTRA_BILL_ACTION, true) })
             }
-            if (repricedBillId != null) {
-                notificationBuilder.addAction(
-                    0,
-                    context.getString(R.string.recurring_alert_update_price),
-                    NotificationActionReceiver.updatePriceIntent(
-                        context,
-                        categoryRequestCode(transactionId, TRACK_SLOT),
-                        transactionId,
-                        notificationId,
-                        repricedBillId
-                    )
-                )
-            } else if (trackCycle != null) {
-                notificationBuilder.addAction(
-                    0,
-                    context.getString(trackActionLabel(trackCycle)),
-                    NotificationActionReceiver.trackIntent(
-                        context,
-                        categoryRequestCode(transactionId, TRACK_SLOT),
-                        transactionId,
-                        notificationId,
-                        trackCycle
-                    )
-                )
-            }
-            val (pickCount, canExclude) =
-                alertLayout(transaction.transactionType, uncategorized, transaction.excludedFromAnalytics, billAction, tripAction = trip != null)
-            if (pickCount > 0) {
-                quickPicksFor(transaction, repository, categoryRepository).take(pickCount).forEachIndexed { index, pick ->
+
+            when (slot) {
+                AlertSlot.BILL -> {
+                    if (repricedBillId != null) {
+                        notificationBuilder.addAction(
+                            0,
+                            context.getString(R.string.recurring_alert_update_price),
+                            NotificationActionReceiver.updatePriceIntent(
+                                context,
+                                categoryRequestCode(transactionId, TRACK_SLOT),
+                                transactionId,
+                                notificationId,
+                                repricedBillId
+                            )
+                        )
+                    } else if (trackCycle != null) {
+                        notificationBuilder.addAction(
+                            0,
+                            context.getString(trackActionLabel(trackCycle)),
+                            NotificationActionReceiver.trackIntent(
+                                context,
+                                categoryRequestCode(transactionId, TRACK_SLOT),
+                                transactionId,
+                                notificationId,
+                                trackCycle
+                            )
+                        )
+                    }
+                }
+
+                AlertSlot.QUICK_PICK -> quickPicksFor(transaction, repository, categoryRepository).firstOrNull()?.let { pick ->
                     val categoryIntent = Intent(context, NotificationActionReceiver::class.java).apply {
                         action = NotificationActionReceiver.ACTION_CHANGE_CATEGORY
                         putExtra(NotificationActionReceiver.EXTRA_TRANSACTION_ID, transactionId)
@@ -1067,16 +1097,14 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                     }
                     val categoryPendingIntent = PendingIntent.getBroadcast(
                         context,
-                        categoryRequestCode(transactionId, index),
+                        categoryRequestCode(transactionId, QUICK_PICK_SLOT),
                         categoryIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                     notificationBuilder.addAction(0, CategoryMapping.label(context, pick, categories), categoryPendingIntent)
                 }
-            }
 
-            if (canExclude) {
-                notificationBuilder.addAction(
+                AlertSlot.EXCLUDE -> notificationBuilder.addAction(
                     0,
                     context.getString(
                         if (transaction.transactionType == TransactionType.INCOME) R.string.notif_txn_action_not_income
@@ -1090,20 +1118,22 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                         undo = false
                     )
                 )
-            }
 
-            if (trip != null) {
-                notificationBuilder.addAction(
-                    0,
-                    context.getString(R.string.notif_txn_action_remove_from_trip),
-                    NotificationActionReceiver.removeFromTripIntent(
-                        context,
-                        categoryRequestCode(transactionId, TRIP_SLOT),
-                        transactionId,
-                        notificationId,
-                        trip.id
+                AlertSlot.TRIP -> trip?.let {
+                    notificationBuilder.addAction(
+                        0,
+                        context.getString(R.string.notif_txn_action_remove_from_trip),
+                        NotificationActionReceiver.removeFromTripIntent(
+                            context,
+                            categoryRequestCode(transactionId, TRIP_SLOT),
+                            transactionId,
+                            notificationId,
+                            it.id
+                        )
                     )
-                )
+                }
+
+                AlertSlot.NONE -> Unit
             }
 
             // The translucent picker: any category, not just the quick picks.
@@ -1111,6 +1141,30 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                 0,
                 context.getString(if (uncategorized) R.string.notif_txn_action_more else R.string.notif_txn_action_change),
                 pickerIntent(context, transactionId, notificationId)
+            )
+
+            // Direct reply straight into the transaction's Description, so a note costs
+            // no trip into the app. RemoteInput cannot deliver typed text through an
+            // immutable PendingIntent, so this one action is FLAG_MUTABLE; see
+            // [NotificationActionReceiver.noteIntent].
+            notificationBuilder.addAction(
+                NotificationCompat.Action.Builder(
+                    0,
+                    context.getString(R.string.notif_txn_action_note),
+                    NotificationActionReceiver.noteIntent(
+                        context,
+                        categoryRequestCode(transactionId, NOTE_SLOT),
+                        transactionId,
+                        notificationId
+                    )
+                )
+                    .addRemoteInput(
+                        RemoteInput.Builder(NotificationActionReceiver.KEY_NOTE)
+                            .setLabel(context.getString(R.string.notif_txn_note_hint))
+                            .build()
+                    )
+                    .setAllowGeneratedReplies(false)
+                    .build()
             )
 
             val notification = notificationBuilder.build()

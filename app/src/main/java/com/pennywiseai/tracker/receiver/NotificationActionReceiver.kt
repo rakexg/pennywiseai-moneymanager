@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import android.widget.Toast
+import androidx.core.app.RemoteInput
 import com.pennywiseai.tracker.R
 import com.pennywiseai.tracker.core.TransactionWidgets
 import com.pennywiseai.tracker.data.database.entity.TransactionEntity
@@ -66,6 +67,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_UPDATE_PRICE = "com.pennywiseai.tracker.ACTION_UPDATE_PRICE"
         const val ACTION_ADD_TAUGHT = "com.pennywiseai.tracker.ACTION_ADD_TAUGHT"
         const val ACTION_REMOVE_FROM_TRIP = "com.pennywiseai.tracker.ACTION_REMOVE_FROM_TRIP"
+        const val ACTION_ADD_NOTE = "com.pennywiseai.tracker.ACTION_ADD_NOTE"
+
+        /** Where the alert's direct reply puts what the user typed. */
+        const val KEY_NOTE = "note_text"
         private const val EXTRA_TRIP_ID = "trip_id"
         private const val EXTRA_UNRECOGNIZED_SMS_ID = "unrecognized_sms_id"
         const val ACTION_CONSCIENCE_RETIRE = "com.pennywiseai.tracker.ACTION_CONSCIENCE_RETIRE"
@@ -149,6 +154,27 @@ class NotificationActionReceiver : BroadcastReceiver() {
                     putExtra(EXTRA_TRIP_ID, tripId)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+        /**
+         * The alert's "Note": a direct reply that writes what the user typed into the
+         * transaction's description.
+         *
+         * FLAG_MUTABLE, unlike every other intent here. RemoteInput fills the typed text
+         * into the PendingIntent as it is sent, which an immutable one forbids, so the
+         * reply would arrive empty. Nothing else in this intent is left for a caller to
+         * set: the action, the transaction and the notification are all fixed here.
+         */
+        fun noteIntent(context: Context, requestCode: Int, transactionId: Long, notificationId: Int): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                Intent(context, NotificationActionReceiver::class.java).apply {
+                    action = ACTION_ADD_NOTE
+                    putExtra(EXTRA_TRANSACTION_ID, transactionId)
+                    putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             )
 
         /** The alert's "Track as … bill": tracks the transaction's merchant as a [billingCycle] bill. */
@@ -317,6 +343,19 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             }
                         }.onFailure { Log.e(TAG, "Error removing a transaction from its trip", it) }
                     }
+                    ACTION_ADD_NOTE -> {
+                        runCatching {
+                            addNote(
+                                context,
+                                entryPoint.transactionRepository(),
+                                transactionId,
+                                RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_NOTE)?.toString()
+                            )
+                        }.onFailure { Log.e(TAG, "Error saving a note", it) }
+                        // The reply field keeps a spinner until this id is posted again or
+                        // cancelled, so dismiss either way, including after a failure.
+                        dismissNotification(context, notificationId)
+                    }
                     ACTION_CONSCIENCE_LIKE, ACTION_CONSCIENCE_RETIRE -> {
                         runCatching { reactToConscience(context, entryPoint.notificationPreferences(), intent) }
                             .onFailure { Log.e(TAG, "Error applying a conscience reaction", it) }
@@ -387,6 +426,30 @@ class NotificationActionReceiver : BroadcastReceiver() {
             refreshWidgets(context)
         }
         return repository.getTransactionById(transactionId)
+    }
+
+    /**
+     * Writes the alert's direct reply into the transaction's description, the same
+     * field the detail screen calls "Description (Optional)".
+     *
+     * A blank reply writes nothing rather than clearing what is there: the shade's
+     * box always opens empty (RemoteInput cannot pre-fill it), so an empty send is
+     * someone changing their mind, not asking for the note to go.
+     */
+    private suspend fun addNote(
+        context: Context,
+        repository: TransactionRepository,
+        transactionId: Long,
+        typed: String?
+    ) {
+        val note = typed?.trim().orEmpty()
+        if (note.isEmpty()) return
+        val transaction = repository.getTransactionById(transactionId) ?: run {
+            Log.w(TAG, "Transaction not found for a note: $transactionId")
+            return
+        }
+        repository.updateTransaction(transaction.copy(description = note))
+        refreshWidgets(context)
     }
 
     private fun confirmTransaction(context: Context, notificationId: Int) {
